@@ -71,6 +71,23 @@ SCHEMA = {
     "required": ["translations"],
     "additionalProperties": False,
 }
+# APIキー課金ではなく、各CLIのサブスクリプションログインを使わせるため除外する。
+CLAUDE_ENV_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SIMPLE",
+)
+OPENAI_ENV_KEYS = (
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+)
+# 翻訳はトークン数が多いため、価格・性能がSonnetに近いSolを既定にする。
+DEFAULT_MODELS = {"claude": "sonnet", "openai": "gpt-6.2-sol"}
 
 
 @dataclass(frozen=True)
@@ -386,19 +403,64 @@ def batches(passages: list[Passage]) -> Iterator[list[str]]:
         yield batch
 
 
-def translate_batch(texts: list[str], model: str) -> list[str]:
-    payload = [{"id": index, "text": text} for index, text in enumerate(texts)]
+def clean_env(keys: tuple[str, ...]) -> dict[str, str]:
     env = os.environ.copy()
-    for key in (
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_SIMPLE",
-    ):
+    for key in keys:
         env.pop(key, None)
+    return env
+
+
+def resolve_provider(provider: str, model: str | None) -> tuple[str, str | None]:
+    if provider == "codex":
+        provider = "openai"
+    if model is None:
+        model = DEFAULT_MODELS.get(provider)
+    return provider, model
+
+
+def cache_key(provider: str, model: str | None, texts: list[str]) -> str:
+    if provider == "claude":
+        # 既存のキャッシュをそのまま使えるよう、従来のキー生成を維持する。
+        parts = [model, PROMPT, SCHEMA, texts]
+    else:
+        parts = [
+            provider,
+            model,
+            "low",
+            PROMPT,
+            SCHEMA,
+            texts,
+        ]
+    return sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def parse_translations(structured: object, texts: list[str], label: str) -> list[str]:
+    rows = structured.get("translations", []) if isinstance(structured, dict) else []
+    translations: dict[int, str] = {}
+    valid = isinstance(rows, list) and len(rows) == len(texts)
+    if valid:
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("id"), int)
+                or isinstance(row.get("id"), bool)
+                or not isinstance(row.get("text"), str)
+                or row["id"] in translations
+            ):
+                valid = False
+                break
+            translations[row["id"]] = row["text"].strip()
+    if (
+        not valid
+        or translations.keys() != set(range(len(texts)))
+        or not all(translations.values())
+    ):
+        raise RuntimeError(f"{label}の応答に抜け、重複、または空の訳文がありました。")
+    return [translations[index] for index in range(len(texts))]
+
+
+def translate_batch_claude(texts: list[str], model: str) -> list[str]:
+    payload = [{"id": index, "text": text} for index, text in enumerate(texts)]
     command = [
         "claude",
         "-p",
@@ -421,7 +483,7 @@ def translate_batch(texts: list[str], model: str) -> list[str]:
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True,
             encoding="utf-8",
-            env=env,
+            env=clean_env(CLAUDE_ENV_KEYS),
             timeout=300,
         )
     except FileNotFoundError as exc:
@@ -453,26 +515,150 @@ def translate_batch(texts: list[str], model: str) -> list[str]:
             f"Claude Codeで翻訳できませんでした。{reason}\n"
             "ログインに関するエラーの場合は claude auth login を実行してください。"
         )
-    structured = envelope.get("structured_output") or {}
-    rows = structured.get("translations", [])
-    translations = {row["id"]: row["text"].strip() for row in rows}
-    if (
-        len(rows) != len(texts)
-        or translations.keys() != set(range(len(texts)))
-        or not all(translations.values())
+    return parse_translations(envelope.get("structured_output"), texts, "Claude Code")
+
+
+def check_openai_login() -> None:
+    try:
+        result = subprocess.run(
+            ["codex", "login", "status"],
+            capture_output=True,
+            encoding="utf-8",
+            env=clean_env(OPENAI_ENV_KEYS),
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "Codexが見つかりません。codexをインストールしてください。"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Codexのログイン状態を確認できませんでした。") from exc
+    if result.returncode != 0 or not any(
+        line.strip() == "Logged in using ChatGPT"
+        for stream in (result.stdout, result.stderr)
+        for line in stream.splitlines()
     ):
         raise RuntimeError(
-            "Claude Codeの応答に抜け、重複、または空の訳文がありました。"
+            "CodexにChatGPTアカウントでログインしていません。"
+            "codex login を実行してChatGPTアカウントでログインしてください。"
+            "APIキーでログインしている場合は、先に codex logout を実行してください。"
         )
-    return [translations[index] for index in range(len(texts))]
+
+
+def translate_batch_openai(texts: list[str], model: str | None) -> list[str]:
+    payload = [{"id": index, "text": text} for index, text in enumerate(texts)]
+    # 呼び出し元のプロジェクト設定やAGENTS.mdに影響されないよう、空の
+    # 一時ディレクトリで実行する。翻訳対象は信頼できないPDF由来のテキスト。
+    with TemporaryDirectory(prefix="simple-honyaku-codex-") as directory:
+        schema_file = Path(directory) / "schema.json"
+        output_file = Path(directory) / "last-message.json"
+        schema_file.write_text(json.dumps(SCHEMA), encoding="utf-8")
+        command = [
+            "codex",
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c",
+            'forced_login_method="chatgpt"',
+            "-c",
+            # 翻訳は単純な作業なので、思考トークンを抑える。
+            'model_reasoning_effort="low"',
+            "-c",
+            "project_doc_max_bytes=0",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            'approval_policy="never"',
+            "--color",
+            "never",
+            "--output-schema",
+            str(schema_file),
+            "--output-last-message",
+            str(output_file),
+        ]
+        for feature in (
+            "shell_tool",
+            "apps",
+            "browser_use",
+            "computer_use",
+            "image_generation",
+            "multi_agent",
+            "plugins",
+            "hooks",
+        ):
+            command.extend(["--disable", feature])
+        if model is not None:
+            command += ["--model", model]
+        command.append(PROMPT)
+        try:
+            result = subprocess.run(
+                command,
+                input=json.dumps(payload, ensure_ascii=False),
+                capture_output=True,
+                encoding="utf-8",
+                env=clean_env(OPENAI_ENV_KEYS),
+                cwd=directory,
+                timeout=300,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                "Codexが見つかりません。codexをインストールしてください。"
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                "Codexの応答を5分待ちました。再実行すると続きから翻訳できます。"
+            ) from exc
+
+        if result.returncode:
+            reason = result.stderr.strip() or result.stdout.strip()
+            # Codexはプロンプトや入力をstderrへ再掲するため、ERROR行だけを拾う。
+            errors = [
+                line.strip()
+                for line in reason.splitlines()
+                if line.strip().startswith(("ERROR", "error"))
+            ]
+            detail = errors[-1] if errors else reason
+            message = f"Codexで翻訳できませんでした（終了コード {result.returncode}）。"
+            if detail:
+                prefix = "（前略）" if len(detail) > 1000 else ""
+                message += f"\n{prefix}{detail[-1000:]}"
+            if re.search(r"login|auth|401|403", reason, re.IGNORECASE):
+                message += (
+                    "\nログインに関するエラーの場合は、codex login を実行して"
+                    "ChatGPTアカウントでログインしてください。"
+                )
+            raise RuntimeError(message)
+        try:
+            structured = json.loads(output_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise RuntimeError(
+                "Codexの応答をJSONとして読み込めませんでした。"
+            ) from None
+    return parse_translations(structured, texts, "Codex")
+
+
+def translate_batch(
+    texts: list[str], model: str | None = None, *, provider: str = "claude"
+) -> list[str]:
+    provider, model = resolve_provider(provider, model)
+    if provider == "openai":
+        return translate_batch_openai(texts, model)
+    return translate_batch_claude(texts, model or DEFAULT_MODELS["claude"])
 
 
 def translate(
     passages: list[Passage],
-    model: str,
+    model: str | None,
     cache: Path,
     jobs: int = DEFAULT_JOBS,
+    *,
+    provider: str = "claude",
 ) -> list[str]:
+    provider, model = resolve_provider(provider, model)
     groups = list(batches(passages))
     translated: dict[int, list[str]] = {}
     pending = []
@@ -481,9 +667,7 @@ def translate(
             "CREATE TABLE IF NOT EXISTS translations (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
         for index, texts in enumerate(groups):
-            key = sha256(
-                json.dumps([model, PROMPT, SCHEMA, texts]).encode()
-            ).hexdigest()
+            key = cache_key(provider, model, texts)
             row = db.execute(
                 "SELECT value FROM translations WHERE key = ?", (key,)
             ).fetchone()
@@ -492,6 +676,8 @@ def translate(
             else:
                 translated[index] = json.loads(row[0])
 
+        if pending and provider == "openai":
+            check_openai_login()
         workers = min(jobs, len(pending)) or 1
         if pending:
             print(
@@ -503,7 +689,7 @@ def translate(
         failure: RuntimeError | None = None
         with ThreadPoolExecutor(max_workers=workers) as pool:
             running = {
-                pool.submit(translate_batch, texts, model): (index, key)
+                pool.submit(translate_batch, texts, model, provider=provider): (index, key)
                 for index, key, texts in islice(tasks, workers)
             }
             while running:
@@ -534,10 +720,9 @@ def translate(
                 # Keep completed work after a failure without starting any more requests.
                 if failure is None:
                     for index, key, texts in islice(tasks, len(finished)):
-                        running[pool.submit(translate_batch, texts, model)] = (
-                            index,
-                            key,
-                        )
+                        running[
+                            pool.submit(translate_batch, texts, model, provider=provider)
+                        ] = (index, key)
 
         if failure is not None:
             raise failure
@@ -629,7 +814,14 @@ def main() -> int:
         help="PDFの先頭を1とするページ範囲（例 3 または 3-7）",
     )
     parser.add_argument(
-        "--model", default="sonnet", help="Claude Codeのモデル（既定は sonnet）"
+        "--provider",
+        choices=("claude", "openai", "codex"),
+        default="claude",
+        help="翻訳に使うサービス（既定は claude。codex は openai の別名）",
+    )
+    parser.add_argument(
+        "--model",
+        help="モデル名（既定は claude が sonnet、openai が gpt-6.2-sol）",
     )
     parser.add_argument(
         "-j",
@@ -670,7 +862,9 @@ def main() -> int:
             print(f"PDFを解析中 {name}", file=sys.stderr, flush=True)
             passages = extract(pdf, args.pages)
         cache = output.with_name(f"{output.name}.cache.sqlite3")
-        translations = translate(passages, args.model, cache, args.jobs)
+        translations = translate(
+            passages, args.model, cache, args.jobs, provider=args.provider
+        )
         write_html(output, render(name, passages, translations))
     except (RuntimeError, OSError, sqlite3.Error) as exc:
         print(f"エラー {exc}", file=sys.stderr)
